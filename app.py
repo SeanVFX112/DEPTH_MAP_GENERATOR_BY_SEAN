@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter
 from PySide6.QtWidgets import *
 
 VIDEO = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-VERSION = 3
+VERSION = 4
 UPDATE_REPO = "SeanVFX112/DEPTH_MAP_GENERATOR_BY_SEAN"
 TOKEN = "(FILE NAME HERE)"
 EFFORT = {"FAST": ("Small", 518, False), "BALANCED": ("Base", 518, False), "MAXIMUM": ("Large", 756, True)}
@@ -84,7 +84,7 @@ class Job(QThread):
 
     def __init__(self, path, cfg):
         super().__init__()
-        self.path, self.cfg, self.error, self.shown = path, cfg, "", 0
+        self.path, self.cfg, self.error, self.shown, self.output = path, cfg, "", 0, ""
 
     def run(self):
         try:
@@ -150,6 +150,7 @@ class Job(QThread):
             if not done:
                 raise RuntimeError("NO FRAMES COULD BE READ")
             ok = True
+            self.output = str(out / f"{name}_00001.png" if sequence else out)
         finally:
             reader.close()
             if writer:
@@ -319,6 +320,7 @@ class Main(QWidget):
         self.store = QSettings("PassMaker", "PassMaker")
         self.cfg = {**DEFAULTS, **json.loads(self.store.value("cfg", "{}"))}
         self.clips, self.job, self.current = [], None, None
+        self.result = None
 
         root = QHBoxLayout(self)
         pad = QWidget()  # balances the clip bar so the middle is the true middle
@@ -416,6 +418,14 @@ class Main(QWidget):
                 c.status.setText("QUEUED")
         self.next_job()
 
+    def ae_render(self, kind, source, result):
+        saved, self.result = self.cfg, Path(result)
+        self.cfg = {**saved, "depth": kind == "depth", "normal": kind == "normal",
+                    "quality": "SOURCE", "format": FORMATS[1]}
+        self.add([source])
+        self.render_all()
+        self.cfg = saved
+
     def next_job(self):
         if self.job:
             return
@@ -443,8 +453,15 @@ class Main(QWidget):
             clip.bar.setValue(100)
         clip.status.setText(error.upper()[:80] if error else "COMPLETE")
         clip.status.setToolTip(error)
+        output = self.job.output
         self.job, self.current = None, None
         self.next_job()
+        if self.result:  # started by After Effects
+            if error:
+                QMessageBox.warning(self, "DEPTH_MAP_GENERATOR_BY_SEAN", error)
+            else:
+                self.result.write_text(output, encoding="utf-8")
+            self.close()
 
     def stop(self):
         for c in self.clips:
@@ -492,4 +509,6 @@ if __name__ == "__main__":
     app.setStyleSheet(STYLE)
     window = Main()
     window.show()
+    if sys.argv[1:2] == ["--render"]:
+        window.ae_render(*sys.argv[2:5])
     sys.exit(app.exec())
