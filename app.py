@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter
 from PySide6.QtWidgets import *
 
 VIDEO = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-VERSION = 4
+VERSION = 5
 UPDATE_REPO = "SeanVFX112/DEPTH_MAP_GENERATOR_BY_SEAN"
 TOKEN = "(FILE NAME HERE)"
 EFFORT = {"FAST": ("Small", 518, False), "BALANCED": ("Base", 518, False), "MAXIMUM": ("Large", 756, True)}
@@ -76,6 +76,54 @@ def normals(d, directx):
     n = np.dstack((-dx, -dy if directx else dy, np.ones_like(d)))
     n /= np.linalg.norm(n, axis=2, keepdims=True)
     return n * 0.5 + 0.5
+
+
+def serve():
+    """Background worker for the After Effects effect."""
+    import hashlib, socket, struct
+    server = socket.socket()
+    try:
+        server.bind(("127.0.0.1", 47821))
+    except OSError:
+        return  # already running
+    server.listen()
+    server.settimeout(600)  # quit after 10 idle minutes
+    cache = {}
+    while True:
+        try:
+            conn = server.accept()[0]
+        except socket.timeout:
+            return
+        with conn, conn.makefile("rwb") as f:
+            try:
+                magic, w, h, mode, effort, black, white, flags, strength = struct.unpack("<9i", f.read(36))
+                if magic != 0x31474D44 or not (0 < w <= 16384 and 0 < h <= 16384):
+                    continue
+                raw = f.read(w * h * 3)
+                key = (hashlib.sha1(raw).digest(), w, h, effort)
+                if key not in cache:
+                    rgb = np.frombuffer(raw, np.uint8).reshape(h, w, 3).copy()
+                    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                    d = refine(predict(rgb, list(EFFORT)[effort - 1]), gray)
+                    if len(cache) >= 24:
+                        cache.pop(next(iter(cache)))
+                    cache[key] = stabilize(d, gray, None)[0]
+                d = cache[key]
+                lo, hi = black / 10000, white / 10000
+                d = np.clip((d - lo) / max(hi - lo, 1e-3), 0, 1).astype(np.float32)
+                if flags & 1:
+                    d = 1 - d
+                if mode == 2:
+                    img = normals(d * (strength / 10000), bool(flags & 2))
+                else:
+                    img = np.dstack((d, d, d))
+                f.write(struct.pack("<i", 0) + (img * 255 + 0.5).astype(np.uint8).tobytes())
+            except Exception:
+                traceback.print_exc()
+                try:
+                    f.write(struct.pack("<i", 1))
+                except OSError:
+                    pass
 
 
 class Job(QThread):
@@ -501,6 +549,9 @@ QComboBox QAbstractItemView { background:#101010; border:1px solid #555555; sele
 """
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--serve"]:
+        serve()
+        sys.exit()
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.ico"))))
     app.setStyle("Fusion")
