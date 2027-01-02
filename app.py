@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter
 from PySide6.QtWidgets import *
 
 VIDEO = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-VERSION = 8
+VERSION = 9
 UPDATE_REPO = "SeanVFX112/DEPTH_MAP_GENERATOR_BY_SEAN"
 TOKEN = "(FILE NAME HERE)"
 EFFORT = {"FAST": ("Small", 518, False), "BALANCED": ("Base", 518, False), "MAXIMUM": ("Large", 756, True)}
@@ -34,7 +34,7 @@ def predict(rgb, effort):
     processor, model = MODELS[size]
     images = [rgb, rgb[:, ::-1].copy()] if flip else [rgb]
     inputs = processor(images=images, size={"height": res, "width": res}, return_tensors="pt").to(device)
-    with torch.inference_mode(), torch.autocast("cuda", enabled=device == "cuda"):
+    with torch.inference_mode():
         d = model(**inputs).predicted_depth.float().cpu().numpy()
     return (d[0] + d[1][:, ::-1]) / 2 if flip else d[0]
 
@@ -155,7 +155,7 @@ def freeze(line, stage):
         traceback.print_exc()
         text = f"ERROR: {e}"
     Path(result).write_text(text, encoding="utf-8")
-    stage(100, "RENDER FAILED" if text.startswith("ERROR") else "RENDER COMPLETE")
+    stage(100, f"FAILED: {text[7:50]}" if text.startswith("ERROR") else "RENDER COMPLETE")
 
 
 def serve(stage=lambda pct, text: None):
@@ -204,9 +204,9 @@ def serve(stage=lambda pct, text: None):
                 out = (img * 32768 + 0.5).astype(np.uint16) if deep else dither(img)
                 f.write(struct.pack("<i", 0) + out.tobytes())
                 stage(100, "DEPTH MAP READY")
-            except Exception:
+            except Exception as e:
                 traceback.print_exc()
-                stage(100, "FAILED, SEE log.txt")
+                stage(100, f"FAILED: {e}"[:50])
                 try:
                     f.write(struct.pack("<i", 1))
                 except OSError:
