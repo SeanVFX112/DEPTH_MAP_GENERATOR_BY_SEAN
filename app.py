@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter
 from PySide6.QtWidgets import *
 
 VIDEO = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-VERSION = 10
+VERSION = 11
 UPDATE_REPO = "SeanVFX112/DEPTH_MAP_GENERATOR_BY_SEAN"
 TOKEN = "(FILE NAME HERE)"
 EFFORT = {"FAST": ("Small", 518, False), "BALANCED": ("Base", 518, False), "MAXIMUM": ("Large", 756, True)}
@@ -52,7 +52,7 @@ def refine(d, gray):
 
 
 def stabilize(d, gray, prev):
-    """Reduces flicker: steady depth range, plus blending where the picture did not move."""
+    """Reduces flicker by keeping the depth range steady. Never mixes frames (that ghosts)."""
     lo, hi = np.percentile(d, (0.5, 99.5))
     diff = None
     if prev:
@@ -62,9 +62,6 @@ def stabilize(d, gray, prev):
     if diff is not None:
         lo, hi = 0.9 * prev[2] + 0.1 * lo, 0.9 * prev[3] + 0.1 * hi
     n = np.clip((d - lo) / max(hi - lo, 1e-6), 0, 1).astype(np.float32)
-    if diff is not None:
-        keep = 0.5 * np.clip(1 - diff / 12, 0, 1)
-        n = n * (1 - keep) + prev[1] * keep
     return n, (gray, n, lo, hi)
 
 
