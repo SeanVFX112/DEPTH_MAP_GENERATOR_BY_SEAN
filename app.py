@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter
 from PySide6.QtWidgets import *
 
 VIDEO = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-VERSION = 9
+VERSION = 10
 UPDATE_REPO = "SeanVFX112/DEPTH_MAP_GENERATOR_BY_SEAN"
 TOKEN = "(FILE NAME HERE)"
 EFFORT = {"FAST": ("Small", 518, False), "BALANCED": ("Base", 518, False), "MAXIMUM": ("Large", 756, True)}
@@ -163,20 +163,29 @@ def serve(stage=lambda pct, text: None):
     import hashlib, socket, struct
     server = socket.socket()
     try:
-        server.bind(("127.0.0.1", 47821))
+        server.bind(("127.0.0.1", 47822))
     except OSError:
         return  # already running
     server.listen()
-    server.settimeout(600)  # quit after 10 idle minutes
+    server.settimeout(5)
+    stamp, idle = Path(__file__).stat().st_mtime, time.monotonic()
     cache = {}
     while True:
+        if Path(__file__).stat().st_mtime != stamp:
+            return  # app was updated: the next request starts the new version
         try:
             conn = server.accept()[0]
         except socket.timeout:
-            return
+            if time.monotonic() - idle > 600:
+                return
+            continue
+        idle = time.monotonic()
+        conn.settimeout(None)
         with conn, conn.makefile("rwb") as f:
             try:
                 head = f.read(4)
+                if not head:
+                    continue  # the button only checking that the worker is up
                 if head == b"DMGJ":
                     freeze(f.readline().decode("ascii").strip(), stage)
                     continue
