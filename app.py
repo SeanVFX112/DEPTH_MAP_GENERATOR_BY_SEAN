@@ -6,12 +6,12 @@ os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 import torch  # must load before PySide6 (Windows DLL conflict)
 import cv2, imageio_ffmpeg
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal, QSettings, QRect, QRectF
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, QSettings, QRect, QRectF
 from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter
 from PySide6.QtWidgets import *
 
 VIDEO = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-VERSION = 6
+VERSION = 7
 UPDATE_REPO = "SeanVFX112/DEPTH_MAP_GENERATOR_BY_SEAN"
 TOKEN = "(FILE NAME HERE)"
 EFFORT = {"FAST": ("Small", 518, False), "BALANCED": ("Base", 518, False), "MAXIMUM": ("Large", 756, True)}
@@ -84,7 +84,48 @@ def dither(img):
     return np.clip(img * 255 + noise, 0, 255).astype(np.uint8)
 
 
-def serve():
+def adjust(d, black, white, invert, smooth):
+    """The effect's smoothing, levels (0-100) and invert."""
+    if smooth:
+        a = smooth / 100
+        d = cv2.bilateralFilter(d, 9, 0.005 + 0.05 * a, 2 + 6 * a)
+    d = np.clip((d - black / 100) / max((white - black) / 100, 1e-3), 0, 1).astype(np.float32)
+    return 1 - d if invert else d
+
+
+def run_server():
+    """Background worker plus a small floating progress bar."""
+    import threading
+
+    class Bar(QProgressBar):
+        stage = Signal(int, str)
+
+        def show_stage(self, pct, text):
+            if pct < 0:
+                return QApplication.quit()
+            self.setValue(pct)
+            self.setFormat(f"{text}  %p%")
+            self.show()
+            if pct == 100:
+                QTimer.singleShot(700, lambda: self.value() == 100 and self.hide())
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    bar = Bar()
+    bar.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
+    bar.setAttribute(Qt.WA_ShowWithoutActivating)
+    bar.setAlignment(Qt.AlignCenter)
+    bar.resize(380, 34)
+    area = app.primaryScreen().availableGeometry()
+    bar.move(area.right() - 400, area.bottom() - 54)
+    bar.setStyleSheet("QProgressBar { background:#000; color:#fff; border:1px solid #fff; font-weight:600; }"
+                      "QProgressBar::chunk { background:#666; }")
+    bar.stage.connect(bar.show_stage)
+    threading.Thread(target=lambda: (serve(bar.stage.emit), bar.stage.emit(-1, "")), daemon=True).start()
+    app.exec()
+
+
+def serve(stage=lambda pct, text: None):
     """Background worker for the After Effects effect."""
     import hashlib, socket, struct
     server = socket.socket()
@@ -109,28 +150,26 @@ def serve():
                 raw = f.read(w * h * 3)
                 key = (hashlib.sha1(raw).digest(), w, h, effort)
                 if key not in cache:
+                    stage(10, "LOADING DEPTH MAP")
                     rgb = np.frombuffer(raw, np.uint8).reshape(h, w, 3).copy()
                     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-                    d = refine(predict(rgb, list(EFFORT)[effort - 1]), gray)
+                    raw_depth = predict(rgb, list(EFFORT)[effort - 1])
+                    stage(70, "SHARPENING EDGES")
+                    d = refine(raw_depth, gray)
                     if len(cache) >= 24:
                         cache.pop(next(iter(cache)))
                     cache[key] = stabilize(d, gray, None)[0]
-                d = cache[key]
-                if smooth:  # edge-preserving, removes steps without blurring outlines
-                    a = smooth / 100
-                    d = cv2.bilateralFilter(d, 9, 0.005 + 0.05 * a, 2 + 6 * a)
-                lo, hi = black / 10000, white / 10000
-                d = np.clip((d - lo) / max(hi - lo, 1e-3), 0, 1).astype(np.float32)
-                if flags & 1:
-                    d = 1 - d
+                d = adjust(cache[key], black / 100, white / 100, flags & 1, smooth)
                 if mode == 2:
                     img = normals(d * (strength / 10000), bool(flags & 2))
                 else:
                     img = np.dstack((d, d, d))
                 out = (img * 32768 + 0.5).astype(np.uint16) if deep else dither(img)
                 f.write(struct.pack("<i", 0) + out.tobytes())
+                stage(100, "DEPTH MAP READY")
             except Exception:
                 traceback.print_exc()
+                stage(100, "FAILED, SEE log.txt")
                 try:
                     f.write(struct.pack("<i", 1))
                 except OSError:
@@ -193,6 +232,11 @@ class Job(QThread):
                 rgb = np.ascontiguousarray(rgb)
                 gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
                 d, prev = stabilize(refine(predict(rgb, c["effort"]), gray), gray, prev)
+                if c.get("fx"):
+                    black, white, invert, strength, smooth = c["fx"]
+                    d = adjust(d, black, white, invert, smooth)
+                    if kind == "normal":
+                        d = d * (strength / 100)
                 img = normals(d, c["green"] == GREEN[1]) if kind == "normal" else np.dstack((d, d, d))
                 done += 1
                 if time.monotonic() - self.shown > 0.1:  # live preview
@@ -477,10 +521,14 @@ class Main(QWidget):
                 c.status.setText("QUEUED")
         self.next_job()
 
-    def ae_render(self, kind, source, result):
+    def ae_render(self, kind, source, result, *fx):
         saved, self.result = self.cfg, Path(result)
         self.cfg = {**saved, "depth": kind == "depth", "normal": kind == "normal",
                     "quality": "SOURCE", "format": FORMATS[1]}
+        if fx:  # effort, black, white, invert, strength, directx, smoothing
+            effort, black, white, invert, strength, directx, smooth = map(float, fx)
+            self.cfg.update(effort=list(EFFORT)[int(effort) - 1], green=GREEN[int(directx)],
+                            fx=(black, white, invert, strength, smooth))
         self.add([source])
         self.render_all()
         self.cfg = saved
@@ -561,7 +609,7 @@ QComboBox QAbstractItemView { background:#101010; border:1px solid #555555; sele
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--serve"]:
-        serve()
+        run_server()
         sys.exit()
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.ico"))))
@@ -572,5 +620,5 @@ if __name__ == "__main__":
     window = Main()
     window.show()
     if sys.argv[1:2] == ["--render"]:
-        window.ae_render(*sys.argv[2:5])
+        window.ae_render(*sys.argv[2:])
     sys.exit(app.exec())
