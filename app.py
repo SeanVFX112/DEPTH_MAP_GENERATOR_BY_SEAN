@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter
 from PySide6.QtWidgets import *
 
 VIDEO = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-VERSION = 5
+VERSION = 6
 UPDATE_REPO = "SeanVFX112/DEPTH_MAP_GENERATOR_BY_SEAN"
 TOKEN = "(FILE NAME HERE)"
 EFFORT = {"FAST": ("Small", 518, False), "BALANCED": ("Base", 518, False), "MAXIMUM": ("Large", 756, True)}
@@ -78,6 +78,12 @@ def normals(d, directx):
     return n * 0.5 + 0.5
 
 
+def dither(img):
+    """8-bit with fine static noise, which breaks up banding."""
+    noise = np.random.default_rng(0).random(img.shape[:2], dtype=np.float32)[..., None]
+    return np.clip(img * 255 + noise, 0, 255).astype(np.uint8)
+
+
 def serve():
     """Background worker for the After Effects effect."""
     import hashlib, socket, struct
@@ -97,7 +103,8 @@ def serve():
         with conn, conn.makefile("rwb") as f:
             try:
                 magic, w, h, mode, effort, black, white, flags, strength = struct.unpack("<9i", f.read(36))
-                if magic != 0x31474D44 or not (0 < w <= 16384 and 0 < h <= 16384):
+                smooth, deep = struct.unpack("<2i", f.read(8)) if magic == 0x32474D44 else (0, 0)
+                if magic not in (0x31474D44, 0x32474D44) or not (0 < w <= 16384 and 0 < h <= 16384):
                     continue
                 raw = f.read(w * h * 3)
                 key = (hashlib.sha1(raw).digest(), w, h, effort)
@@ -109,6 +116,9 @@ def serve():
                         cache.pop(next(iter(cache)))
                     cache[key] = stabilize(d, gray, None)[0]
                 d = cache[key]
+                if smooth:  # edge-preserving, removes steps without blurring outlines
+                    a = smooth / 100
+                    d = cv2.bilateralFilter(d, 9, 0.005 + 0.05 * a, 2 + 6 * a)
                 lo, hi = black / 10000, white / 10000
                 d = np.clip((d - lo) / max(hi - lo, 1e-3), 0, 1).astype(np.float32)
                 if flags & 1:
@@ -117,7 +127,8 @@ def serve():
                     img = normals(d * (strength / 10000), bool(flags & 2))
                 else:
                     img = np.dstack((d, d, d))
-                f.write(struct.pack("<i", 0) + (img * 255 + 0.5).astype(np.uint8).tobytes())
+                out = (img * 32768 + 0.5).astype(np.uint16) if deep else dither(img)
+                f.write(struct.pack("<i", 0) + out.tobytes())
             except Exception:
                 traceback.print_exc()
                 try:
@@ -192,7 +203,7 @@ class Job(QThread):
                     png = cv2.imencode(".png", (img[..., ::-1] * 65535).astype(np.uint16))[1]
                     (out / f"{name}_{done:05d}.png").write_bytes(png.tobytes())
                 else:
-                    writer.send(np.ascontiguousarray((img * 255 + 0.5).astype(np.uint8)))
+                    writer.send(np.ascontiguousarray(dither(img)))
                 pct = int((index + min(done / count, 0.99)) / total * 100)
                 self.progress.emit(pct, f"RENDERING {label} PASS")
             if not done:
