@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter
 from PySide6.QtWidgets import *
 
 VIDEO = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-VERSION = 7
+VERSION = 8
 UPDATE_REPO = "SeanVFX112/DEPTH_MAP_GENERATOR_BY_SEAN"
 TOKEN = "(FILE NAME HERE)"
 EFFORT = {"FAST": ("Small", 518, False), "BALANCED": ("Base", 518, False), "MAXIMUM": ("Large", 756, True)}
@@ -34,7 +34,7 @@ def predict(rgb, effort):
     processor, model = MODELS[size]
     images = [rgb, rgb[:, ::-1].copy()] if flip else [rgb]
     inputs = processor(images=images, size={"height": res, "width": res}, return_tensors="pt").to(device)
-    with torch.inference_mode():
+    with torch.inference_mode(), torch.autocast("cuda", enabled=device == "cuda"):
         d = model(**inputs).predicted_depth.float().cpu().numpy()
     return (d[0] + d[1][:, ::-1]) / 2 if flip else d[0]
 
@@ -100,6 +100,15 @@ def run_server():
     class Bar(QProgressBar):
         stage = Signal(int, str)
 
+        def mousePressEvent(self, e):
+            self.grab_at = e.globalPosition().toPoint() - self.pos()
+
+        def mouseMoveEvent(self, e):
+            self.move(e.globalPosition().toPoint() - self.grab_at)
+
+        def mouseReleaseEvent(self, e):  # remember where it was parked
+            QSettings("PassMaker", "PassMaker").setValue("bar", self.pos())
+
         def show_stage(self, pct, text):
             if pct < 0:
                 return QApplication.quit()
@@ -118,11 +127,35 @@ def run_server():
     bar.resize(380, 34)
     area = app.primaryScreen().availableGeometry()
     bar.move(area.right() - 400, area.bottom() - 54)
+    saved = QSettings("PassMaker", "PassMaker").value("bar")
+    if saved is not None:
+        bar.move(saved)
     bar.setStyleSheet("QProgressBar { background:#000; color:#fff; border:1px solid #fff; font-weight:600; }"
                       "QProgressBar::chunk { background:#666; }")
     bar.stage.connect(bar.show_stage)
     threading.Thread(target=lambda: (serve(bar.stage.emit), bar.stage.emit(-1, "")), daemon=True).start()
     app.exec()
+
+
+def freeze(line, stage):
+    """Background render started by the effect's RENDER / FREEZE button."""
+    from urllib.parse import unquote
+    kind, source, result, effort, black, white, invert, strength, directx, start, length = map(unquote, line.split("|"))
+    try:
+        saved = json.loads(QSettings("PassMaker", "PassMaker").value("cfg", "{}"))
+        cfg = {**DEFAULTS, **saved, "depth": kind == "depth", "normal": kind == "normal", "quality": "SOURCE",
+               "format": "PRORES", "effort": list(EFFORT)[int(float(effort)) - 1], "green": GREEN[int(float(directx))],
+               "fx": (float(black), float(white), float(invert), float(strength), 30),
+               "range": (float(start), float(length))}
+        job = Job(source, cfg)
+        job.progress.connect(stage, Qt.DirectConnection)
+        job.run()
+        text = f"ERROR: {job.error}" if job.error else job.output
+    except Exception as e:
+        traceback.print_exc()
+        text = f"ERROR: {e}"
+    Path(result).write_text(text, encoding="utf-8")
+    stage(100, "RENDER FAILED" if text.startswith("ERROR") else "RENDER COMPLETE")
 
 
 def serve(stage=lambda pct, text: None):
@@ -143,7 +176,11 @@ def serve(stage=lambda pct, text: None):
             return
         with conn, conn.makefile("rwb") as f:
             try:
-                magic, w, h, mode, effort, black, white, flags, strength = struct.unpack("<9i", f.read(36))
+                head = f.read(4)
+                if head == b"DMGJ":
+                    freeze(f.readline().decode("ascii").strip(), stage)
+                    continue
+                magic, w, h, mode, effort, black, white, flags, strength = struct.unpack("<9i", head + f.read(32))
                 smooth, deep = struct.unpack("<2i", f.read(8)) if magic == 0x32474D44 else (0, 0)
                 if magic not in (0x31474D44, 0x32474D44) or not (0 < w <= 16384 and 0 < h <= 16384):
                     continue
@@ -195,10 +232,12 @@ class Job(QThread):
 
     def render(self, kind, index, total):
         c, src = self.cfg, Path(self.path)
-        reader = imageio_ffmpeg.read_frames(str(src))
+        start, length = c.get("range", (0, 0))
+        reader = imageio_ffmpeg.read_frames(str(src), input_params=["-ss", str(start)] if start else [],
+                                            output_params=["-t", str(length)] if length else [])
         meta = next(reader)
         (w, h), fps = meta["size"], meta["fps"]
-        count = max(1, round(meta["duration"] * fps))
+        count = max(1, round((length or meta["duration"]) * fps))
         target = QUALITY[c["quality"]]
         scale = min(1, target / min(w, h)) if target else 1
         ow, oh = int(round(w * scale)) // 2 * 2, int(round(h * scale)) // 2 * 2
@@ -207,7 +246,8 @@ class Job(QThread):
         folder.mkdir(parents=True, exist_ok=True)
         sequence = c["format"] == FORMATS[1]
         name = c[kind + "_name"].replace(TOKEN, src.stem)
-        ext = "" if sequence else ".mp4"
+        prores = c["format"] == "PRORES"
+        ext = "" if sequence else ".mov" if prores else ".mp4"
         out, number = folder / (name + ext), 2
         while out.exists():  # never overwrite
             out, number = folder / f"{name}_{number}{ext}", number + 1
@@ -218,6 +258,11 @@ class Job(QThread):
         try:
             if sequence:
                 out.mkdir()
+            elif prores:  # QuickTime ProRes 422, 10-bit
+                writer = imageio_ffmpeg.write_frames(
+                    str(out), (ow, oh), fps=fps, codec="prores_ks", quality=None, macro_block_size=1,
+                    pix_fmt_in="rgb48le", pix_fmt_out="yuv422p10le", output_params=["-profile:v", "2"])
+                writer.send(None)
             else:
                 writer = imageio_ffmpeg.write_frames(
                     str(out), (ow, oh), fps=fps, codec="libx264", quality=None, macro_block_size=1,
@@ -246,6 +291,8 @@ class Job(QThread):
                 if sequence:
                     png = cv2.imencode(".png", (img[..., ::-1] * 65535).astype(np.uint16))[1]
                     (out / f"{name}_{done:05d}.png").write_bytes(png.tobytes())
+                elif prores:
+                    writer.send(np.ascontiguousarray((img * 65535 + 0.5).astype(np.uint16)))
                 else:
                     writer.send(np.ascontiguousarray(dither(img)))
                 pct = int((index + min(done / count, 0.99)) / total * 100)
